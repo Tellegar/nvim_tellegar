@@ -555,6 +555,11 @@ end
 --- is picked up in the same pass. It can't clobber what we just saved: the
 --- root is unchanged, so resolve() keeps the in-memory config rather than
 --- reloading over it.
+---
+--- A session override of this root is dropped on the way: being saved is what
+--- makes it win from now on, and a leftover override would keep outranking
+--- that. Unless it's still needed - a tracked root nested below this one is
+--- nearer to the file and would win without the override.
 ---@return boolean written
 function M.track()
 	if not M.root then
@@ -564,6 +569,12 @@ function M.track()
 		return false
 	end
 	if M.path then
+		cpp_project.refresh_known_projects()
+		local pinned = cpp_project.session_roots[M.root]
+		cpp_project.session_roots[M.root] = nil
+		if cpp_project.find_root(M.path) ~= M.root then
+			cpp_project.session_roots[M.root] = pinned
+		end
 		M.resolve(M.path)
 	else
 		cpp_project.refresh_known_projects()
