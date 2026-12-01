@@ -14,7 +14,7 @@
 --- persists it when the project is tracked.
 ---
 --- Fields left unset here fall through to the selected cmake preset, and then
---- to a hardcoded default — see eval_config below, which reports where each
+--- to a hardcoded default — see session.eval_config, which reports where each
 --- effective value came from so the display can dim inherited ones.
 ---
 --- header: the tab strip (see cmake_menu.tabs).  footer: the selected item's
@@ -110,116 +110,6 @@ local function define_set(cfg, name, value)
 		end
 	end
 	cfg.defines[#cfg.defines + 1] = { name = name, value = value }
-end
-
-----------------------------------------------------------------------------------------------------
--- effective config
-----------------------------------------------------------------------------------------------------
-
-local Source = {
-	value = "value",
-	default = "default",
-	preset = "preset",
-}
-
----@class CMake.ConfigSource
----@field cmake_preset_name string Source.*
----@field build_dir string Source.*
----@field generator string Source.*
----@field defines string[] Source.* per entry, parallel to CMake.Config.defines
-
---- Fold the selected config over its preset: for each field, the explicitly
---- set value wins, else the preset's, else a hardcoded default. The parallel
---- `source` says which of the three each effective value came from, which is
---- what lets the display dim inherited values and config_filter_preset drop
---- the ones `--preset` will supply on its own.
----@return CMake.Config eff
----@return CMake.ConfigSource source
-local function eval_config()
-	local eff, source = {}, {}
-	local config = project.config
-	local config_preset = project.preset()
-
-	if config.cmake_preset_name then
-		eff.cmake_preset_name = config.cmake_preset_name
-		source.cmake_preset_name = Source.value
-	else
-		eff.cmake_preset_name = nil
-		source.cmake_preset_name = Source.default
-	end
-
-	if config.build_dir then
-		eff.build_dir = config.build_dir
-		source.build_dir = Source.value
-	elseif config.cmake_preset_name and config_preset and config_preset.build_dir then
-		eff.build_dir = config_preset.build_dir
-		source.build_dir = Source.preset
-	else
-		eff.build_dir = "build"
-		source.build_dir = Source.default
-	end
-
-	if config.generator then
-		eff.generator = config.generator
-		source.generator = Source.value
-	elseif config.cmake_preset_name and config_preset and config_preset.generator then
-		eff.generator = config_preset.generator
-		source.generator = Source.preset
-	else
-		eff.generator = nil
-		source.generator = Source.default
-	end
-
-	eff.defines = {}
-	source.defines = {}
-
-	local defines = {} ---@type table[string,integer]
-	for _, d in ipairs(config.defines or {}) do
-		eff.defines[#eff.defines+1] = { name=d.name, value=d.value }
-		source.defines[#source.defines+1] = Source.value
-		defines[d.name] = true
-		defines[d.name] = #eff.defines
-	end
-
-	if config.cmake_preset_name and config_preset and config_preset.defines then
-		for _, d in ipairs(config_preset.defines or {}) do
-			if not defines[d.name] then
-				eff.defines[#eff.defines+1] = { name=d.name, value=d.value }
-				source.defines[#source.defines+1] = Source.preset
-				defines[d.name] = #eff.defines
-			end
-		end
-	end
-
-	return eff, source
-end
-
---- Strips preset-sourced values out of `eff_config`, leaving only what was
---- set explicitly or falls back to a hardcoded default (e.g. build_dir
---- defaulting to "build"). This is what should actually be passed to cmake —
---- preset-sourced defines/build_dir/generator are handled by --preset itself
---- once presets are wired up, and shouldn't also be re-emitted as explicit
---- flags.
----@param eff_config CMake.Config
----@param eff_source CMake.ConfigSource
----@return CMake.Config
-local function config_filter_preset(eff_config, eff_source)
-	local raw = {}
-
-	for _, key in ipairs{ "cmake_preset_name", "build_dir", "generator" } do
-		if eff_source[key] ~= Source.preset then
-			raw[key] = eff_config[key]
-		end
-	end
-
-	raw.defines = {}
-	for i, d in ipairs(eff_config.defines or {}) do
-		if eff_source.defines[i] ~= Source.preset then
-			raw.defines[#raw.defines + 1] = d
-		end
-	end
-
-	return raw
 end
 
 ----------------------------------------------------------------------------------------------------
@@ -480,7 +370,7 @@ end
 
 local function body_item_command_preview()
 	r:item_begin()
-	local raw = config_filter_preset(eff_config, eff_source)
+	local raw = project.command_config()
 	render_command_preview(cmake.command_parts(raw))
 	r:item_end()
 	acts:set{
@@ -528,7 +418,7 @@ local function render(m)
 	r.margin = "  "
 	acts:begin(r)
 
-	eff_config, eff_source = eval_config()
+	eff_config, eff_source = project.eval_config()
 
 	r:line("")
 	-- A preset name that this project's CMakePresets.json doesn't define

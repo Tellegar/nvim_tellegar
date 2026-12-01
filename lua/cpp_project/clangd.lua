@@ -298,6 +298,41 @@ function M.stop(root)
 	end
 end
 
+--- Restarts `root`'s client so it re-reads the compile database, for after a
+--- configure or build. Does nothing when none is running: starting one stays
+--- the user's decision (see the header).
+---
+--- stop() only asks, and until the old client is gone M.start() would reuse it
+--- (vim.lsp.start matches on name and root), so this waits for it first.
+---@param bufnr integer the buffer to start from if none was attached
+---@param root string
+---@param compile_commands_dir string
+function M.restart(bufnr, root, compile_commands_dir)
+	local c = find(root)
+	if not c then
+		return
+	end
+	bufnr = M.buffers(root)[1] or bufnr
+	c:stop()
+
+	local tries = 0
+	local function start_when_gone()
+		if find(root) then
+			tries = tries + 1
+			if tries == 30 then
+				c:stop(true) -- 3 s: it isn't going to exit by itself
+			elseif tries > 60 then
+				vim.notify("clangd did not stop, not restarted", vim.log.levels.WARN)
+				return
+			end
+			vim.defer_fn(start_when_gone, 100)
+		elseif vim.api.nvim_buf_is_valid(bufnr) then
+			M.start(bufnr, root, compile_commands_dir)
+		end
+	end
+	start_when_gone()
+end
+
 --- `root`'s clangd lifecycle state, for cmake_menu's lsp row:
 ---   "stopped"  - no client; the row offers "start lsp"
 ---   "starting" - client exists but hasn't finished the initialize handshake;

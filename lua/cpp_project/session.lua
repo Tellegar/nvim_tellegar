@@ -277,6 +277,114 @@ function M.build_dir()
 end
 
 ----------------------------------------------------------------------------------------------------
+-- effective config
+----------------------------------------------------------------------------------------------------
+
+local Source = {
+	value = "value",
+	default = "default",
+	preset = "preset",
+}
+
+---@class CMake.ConfigSource
+---@field cmake_preset_name string Source.*
+---@field build_dir string Source.*
+---@field generator string Source.*
+---@field defines string[] Source.* per entry, parallel to CMake.Config.defines
+
+--- Fold the selected config over its preset: for each field, the explicitly
+--- set value wins, else the preset's, else a hardcoded default. The parallel
+--- `source` says which of the three each effective value came from, which is
+--- what lets the display dim inherited values and command_config drop
+--- the ones `--preset` will supply on its own.
+---@return CMake.Config eff
+---@return CMake.ConfigSource source
+function M.eval_config()
+	local eff, source = {}, {}
+	local config = M.config
+	local config_preset = M.preset()
+
+	if config.cmake_preset_name then
+		eff.cmake_preset_name = config.cmake_preset_name
+		source.cmake_preset_name = Source.value
+	else
+		eff.cmake_preset_name = nil
+		source.cmake_preset_name = Source.default
+	end
+
+	if config.build_dir then
+		eff.build_dir = config.build_dir
+		source.build_dir = Source.value
+	elseif config.cmake_preset_name and config_preset and config_preset.build_dir then
+		eff.build_dir = config_preset.build_dir
+		source.build_dir = Source.preset
+	else
+		eff.build_dir = "build"
+		source.build_dir = Source.default
+	end
+
+	if config.generator then
+		eff.generator = config.generator
+		source.generator = Source.value
+	elseif config.cmake_preset_name and config_preset and config_preset.generator then
+		eff.generator = config_preset.generator
+		source.generator = Source.preset
+	else
+		eff.generator = nil
+		source.generator = Source.default
+	end
+
+	eff.defines = {}
+	source.defines = {}
+
+	local defines = {} ---@type table[string,integer]
+	for _, d in ipairs(config.defines or {}) do
+		eff.defines[#eff.defines+1] = { name=d.name, value=d.value }
+		source.defines[#source.defines+1] = Source.value
+		defines[d.name] = true
+		defines[d.name] = #eff.defines
+	end
+
+	if config.cmake_preset_name and config_preset and config_preset.defines then
+		for _, d in ipairs(config_preset.defines or {}) do
+			if not defines[d.name] then
+				eff.defines[#eff.defines+1] = { name=d.name, value=d.value }
+				source.defines[#source.defines+1] = Source.preset
+				defines[d.name] = #eff.defines
+			end
+		end
+	end
+
+	return eff, source
+end
+
+--- The config to actually pass to cmake: eval_config() without the
+--- preset-sourced values, leaving only what was set explicitly or falls back to
+--- a hardcoded default (e.g. build_dir defaulting to "build"). `--preset`
+--- supplies the rest itself, so re-emitting it as explicit flags would only
+--- duplicate it. What the Configure tab previews and cpp_project.runner runs.
+---@return CMake.Config
+function M.command_config()
+	local eff, source = M.eval_config()
+	local raw = {}
+
+	for _, key in ipairs{ "cmake_preset_name", "build_dir", "generator" } do
+		if source[key] ~= Source.preset then
+			raw[key] = eff[key]
+		end
+	end
+
+	raw.defines = {}
+	for i, d in ipairs(eff.defines or {}) do
+		if source.defines[i] ~= Source.preset then
+			raw.defines[#raw.defines + 1] = d
+		end
+	end
+
+	return raw
+end
+
+----------------------------------------------------------------------------------------------------
 -- changing the selection
 ----------------------------------------------------------------------------------------------------
 

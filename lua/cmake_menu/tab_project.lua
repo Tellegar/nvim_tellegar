@@ -16,6 +16,7 @@ local dropdown = require("cmake_menu.dropdown")
 local float = require("cmake_menu.float")
 local project = require("cpp_project.session")
 local render_mod = require("cmake_menu.render")
+local runner = require("cpp_project.runner")
 local session = require("cmake_menu.session")
 local tabs = require("cmake_menu.tabs")
 local utils = require("utils")
@@ -174,6 +175,30 @@ local function body_item_config(r)
 		deletable = config_deletable,
 		on_delete = config_on_delete,
 	}
+end
+
+--- Configure / Build / Run. Each closes the menu and hands over to
+--- cpp_project.runner, whose terminal split can't open from inside a float.
+--- Scheduled for the same reason as body_items_lsp_buffers: the <CR> mapping
+--- re-renders the float after dispatch returns, which a closed one can't survive.
+---@param r CMenu.Render
+---@param m CMenu.Float
+local function body_items_run(r, m)
+	for _, item in ipairs{
+		{ label="Configure", desc="configure", run=runner.configure },
+		{ label="Build",     desc="build",     run=runner.build },
+		{ label="Run",       desc="build and run", run=runner.run },
+	} do
+		r:item_begin()
+		r:line2{{ text=item.label, hl=HL.Action }}
+		r:item_end()
+		acts:set{ key="<CR>", desc=item.desc, action=function()
+			vim.schedule(function()
+				m:close()
+				item.run(session.buf)
+			end)
+		end }
+	end
 end
 
 --- The lsp row: a deliberate, explicit start/stop rather than an autostart, so
@@ -414,6 +439,8 @@ local function render(m)
 		r:line("")
 		body_item_config(r)
 		if project.build_dir() then
+			body_items_run(r, m)
+			r:line("")
 			body_item_start_lsp(r)
 			body_items_lsp_buffers(r, m)
 		end
