@@ -351,6 +351,58 @@ function M.remove(cfg)
 	M.save()
 end
 
+--- Pick a config for a root that has none, from what is already on disk: the
+--- build dir holding the newest compile_commands.json among `build`, its direct
+--- children (build/Debug, build/gcc-debug), and the cmake presets' build dirs.
+--- A preset's build dir selects that preset.
+---
+--- Only for an untracked root. A tracked one has a saved answer, and "nothing
+--- selected" is one too (the menu's "unset"). Being untracked also means
+--- nothing is written: the pick lives in memory until the user tracks it.
+---@return boolean detected
+function M.detect()
+	if not M.root or M.tracked() or M.has_config() then
+		return false
+	end
+
+	local candidates = {} ---@type { dir: string, pick: fun() }[]
+	for _, p in ipairs(cmake_presets.list(M.root)) do
+		local preset = cmake_presets.resolve(M.root, p.name)
+		if preset and preset.build_dir then
+			candidates[#candidates + 1] = {
+				dir = preset.build_dir,
+				pick = function() M.select_preset(p.name) end,
+			}
+		end
+	end
+	local rels = { "build" }
+	for name, kind in vim.fs.dir(M.root .. "/build") do
+		if kind == "directory" then
+			rels[#rels + 1] = "build/" .. name
+		end
+	end
+	for _, rel in ipairs(rels) do
+		candidates[#candidates + 1] = {
+			dir = M.root .. "/" .. rel,
+			pick = function() M.select_build_dir(rel) end,
+		}
+	end
+
+	local best, best_time
+	for _, c in ipairs(candidates) do
+		local stat = vim.uv.fs_stat(c.dir .. "/compile_commands.json")
+		-- strictly newer: of two names for one dir, the preset came first
+		if stat and (not best_time or stat.mtime.sec > best_time) then
+			best, best_time = c, stat.mtime.sec
+		end
+	end
+	if not best then
+		return false
+	end
+	best.pick()
+	return true
+end
+
 ----------------------------------------------------------------------------------------------------
 -- writing
 ----------------------------------------------------------------------------------------------------

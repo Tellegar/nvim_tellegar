@@ -10,22 +10,15 @@
 -- Two ways in. The explicit one is cmake_menu's "start lsp" row in
 -- tab_project: a deliberate action, allowed on any root the user is looking
 -- at. The other is M.setup()'s FileType autocmd (M.autostart), which starts a
--- client without being asked - but only for a project that has already been
--- through the explicit path once, i.e. a tracked root with a saved config
--- whose build dir actually holds a compile database. Everything else is left
--- alone: a not-yet-configured build dir makes clangd fail to find its compile
--- database, so starting eagerly there would just flood the buffer with bogus
--- errors. That gate is the whole difference between the two paths - see
--- M.autostart.
+-- client in the background for any project whose build dir holds a compile
+-- database. Everything else is left alone: a not-yet-configured build dir makes
+-- clangd fail to find its compile database, so starting eagerly there would
+-- just flood the buffer with bogus errors.
 --
--- cmake_menu.setup() owns a second FileType c/cpp/objc/objcpp/cuda autocmd,
--- which offers the menu on a root that *isn't* known yet (see its header);
--- the two are complementary halves of the same question and never both act on
--- one buffer. The third FileType autocmd is watch_new_buffers, which is
--- neither: it only attaches buffers to a client that's *already* running, and
--- registers only once someone has started one. Root detection lives in
--- cpp_project.find_root - this module only starts/attaches clients, given a
--- root someone else resolved.
+-- A second FileType autocmd is watch_new_buffers: it only attaches buffers to
+-- a client that's *already* running, and registers only once someone has
+-- started one. Root detection lives in cpp_project.find_root - this module only
+-- starts/attaches clients, given a root someone else resolved.
 --
 -- TODO(next): when a session's root override changes for a buffer already
 -- attached to a client at the old root, nvim won't retarget that client in
@@ -78,7 +71,7 @@ M.CMD = {
 ---@param bufnr integer
 ---@param root string
 ---@return boolean
-local function belongs_to(bufnr, root)
+function M.belongs_to(bufnr, root)
 	if not (vim.api.nvim_buf_is_loaded(bufnr) and vim.tbl_contains(M.FILETYPES, vim.bo[bufnr].filetype)) then
 		return false
 	end
@@ -100,7 +93,7 @@ end
 ---@param root string
 local function attach_open_buffers(client_id, root)
 	for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-		if belongs_to(buf, root) then
+		if M.belongs_to(buf, root) then
 			vim.lsp.buf_attach_client(buf, client_id)
 		end
 	end
@@ -137,7 +130,7 @@ local function watch_new_buffers()
 		pattern = M.FILETYPES,
 		callback = function(args)
 			for _, c in ipairs(vim.lsp.get_clients({ name = "clangd" })) do
-				if c.config.root_dir and belongs_to(args.buf, c.config.root_dir) then
+				if c.config.root_dir and M.belongs_to(args.buf, c.config.root_dir) then
 					vim.lsp.buf_attach_client(args.buf, c.id)
 				end
 			end
@@ -180,9 +173,8 @@ function M.start(bufnr, root, compile_commands_dir)
 	return id
 end
 
---- Starts a client for `bufnr`'s project without being asked - but only for a
---- project that has already been through the explicit start once. Every gate
---- below is a way of asking that same question; any of them failing is a
+--- Starts a client for `bufnr`'s project without being asked - but only when
+--- there is a compile database to start it on. Any gate below failing is a
 --- silent no-op, since an autostart that declines is the normal case, not an
 --- error worth a message.
 ---
@@ -191,27 +183,20 @@ end
 ---     `gitsigns://` pseudo-buffer is filetype cpp and its name still contains
 ---     the project path, so it resolves to a root and would otherwise
 ---     autostart a client it can't be attached to.
----  2. the root is *tracked* - in cpp_project.project_store, i.e. saved by
----     <C-s> in the menu. This is the load-bearing one. Marker-sniffing finds
----     a root for essentially any C file with a .git above it, so without this
----     the autostart would fire on every file you ever open, including ones
----     you only wanted to read; tracking is the existing, explicit "this is a
----     project of mine" signal, and reusing it means there is no second notion
----     of "known" to keep in sync.
----  3. a config is selected and resolves to a build dir (project.build_dir()
----     non-nil). Note the menu's lsp row can assert() this because the row
----     only renders when it holds; here it's a question, not an invariant.
----  4. that build dir actually holds a compile_commands.json. The gate the
+---  2. a config is selected and resolves to a build dir (project.build_dir()
+---     non-nil). A tracked root brings its saved one; for an untracked one
+---     project.detect() looks for an already-configured build dir. Note the
+---     menu's lsp row can assert() this because the row only renders when it
+---     holds; here it's a question, not an invariant.
+---  3. that build dir actually holds a compile_commands.json. The gate the
 ---     explicit path deliberately doesn't have: pressing "start lsp" with the
 ---     config row in view is a choice to start clangd on whatever is there,
 ---     while an autostart firing into a build dir cmake hasn't configured yet
 ---     would bury the buffer in diagnostics about a missing compile database,
----     for a project the user hadn't asked anything of. A tracked project
----     whose build dir isn't built yet therefore stays quiet, and the menu's
----     row is still there to start it by hand.
+---     for a project the user hadn't asked anything of. Such a project stays
+---     quiet until it's configured.
 ---
---- resolve() repoints cpp_project.session at this buffer's project, which is
---- the same thing cmake_menu's FileType autocmd does; it's a no-op when the
+--- resolve() repoints cpp_project.session at this buffer's project; it's a no-op when the
 --- root is unchanged, so it can't discard config edits that haven't been
 --- committed yet. The resolved root is then passed straight to M.start rather
 --- than re-read from the session afterwards - the session holds one current
@@ -223,12 +208,10 @@ function M.autostart(bufnr)
 
 	local name = vim.api.nvim_buf_get_name(bufnr)
 	local root = project.resolve(name ~= "" and name or vim.fn.getcwd())
-	if not root or not belongs_to(bufnr, root) then
+	if not root or not M.belongs_to(bufnr, root) then
 		return
 	end
-	if not project.tracked() then
-		return
-	end
+	project.detect()
 	local build_dir = project.build_dir()
 	if not build_dir then
 		return
@@ -240,19 +223,12 @@ function M.autostart(bufnr)
 	return M.start(bufnr, root, build_dir)
 end
 
---- Registers the autostart autocmd. Called once, from init.lua, alongside
---- cmake_menu.setup() - the two autocmds are complementary (see the header):
---- this one acts on tracked roots, that one offers the menu on untracked
---- ones, so exactly one of them responds to any given buffer and their
---- relative order doesn't matter.
+--- Registers the autostart autocmd. Called once, from init.lua.
 ---
---- Both end up calling project.resolve() on the same buffer, which is cheap
---- (project_store.read is mtime-cached) and idempotent, so neither needs to
---- know about the other. No per-buffer guard against lazy.nvim's nested
---- re-firing of FileType either, unlike cmake_menu's: a second firing just
---- re-runs the gates and hands M.start a buffer whose client already exists,
---- which vim.lsp.start's (name, root_dir) reuse turns into an attach of an
---- already-attached buffer.
+--- No per-buffer guard against lazy.nvim's nested re-firing of FileType: a
+--- second firing just re-runs the gates and hands M.start a buffer whose client
+--- already exists, which vim.lsp.start's (name, root_dir) reuse turns into an
+--- attach of an already-attached buffer.
 local registered = false
 function M.setup()
 	if registered then

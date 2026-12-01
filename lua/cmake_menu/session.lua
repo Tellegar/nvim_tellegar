@@ -44,7 +44,7 @@ end
 --- Capture `bufnr` (default: the current buffer) and resolve its project. Call
 --- once at the entry point, before the float opens (while buffer 0 is still
 --- the user's file). Takes an explicit bufnr for callers driven by an event's
---- own buffer (e.g. cmake_menu.setup()'s FileType autocmd) rather than
+--- own buffer (e.g. a FileType autocmd) rather than
 --- "whatever's current" - a FileType event can be re-fired nested (lazy.nvim
 --- re-triggers it after lazy-loading plugins that match it), by which point
 --- the current buffer may already be the float's own body buffer from the
