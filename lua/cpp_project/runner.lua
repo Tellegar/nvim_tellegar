@@ -27,11 +27,12 @@ local HEIGHT = 12
 ---@field buf integer        -- the buffer the user was in
 ---@field root string
 ---@field build_dir string   -- absolute
+---@field run CppProject.RunSettings
 ---@field configure string   -- the configure command, exactly as the Configure tab previews it
 
--- What each root last ran, offered as the default next time. In memory only.
+-- The target last picked from the question, offered first the next time. In
+-- memory only - the one to always use is session.run.target.
 local last_target = {} ---@type table<string, string>
-local last_input = {} ---@type table<string, string>
 
 local function notify(msg, level)
 	vim.notify("cmake: " .. msg, level or vim.log.levels.INFO)
@@ -50,6 +51,7 @@ local function snapshot(buf)
 		buf = buf,
 		root = session.root,
 		build_dir = build_dir,
+		run = vim.deepcopy(session.run),
 		configure = cmake.command(session.command_config()),
 	}
 end
@@ -168,25 +170,36 @@ end
 ---@field name string
 ---@field path string absolute path of the executable
 
---- The executables cmake last generated for, or nil when it hasn't answered or
---- the project's CMakeLists.txt is newer than the answer (a target added since).
---- Only the root CMakeLists.txt counts; one in a subdirectory shows up after the
---- next build.
----@param root string
+--- The newest answer's index file, or nil when cmake hasn't answered.
 ---@param build_dir string
----@return CppProject.Run.Target[]?
-local function executables(root, build_dir)
-	local dir = api_dir(build_dir) .. "/reply/"
+---@return string?
+local function newest_index(build_dir)
 	-- cmake names the index so that the newest sorts last
-	local indexes = vim.fn.glob(dir .. "index-*.json", true, true)
+	local indexes = vim.fn.glob(api_dir(build_dir) .. "/reply/index-*.json", true, true)
 	table.sort(indexes)
-	local newest = indexes[#indexes]
-	if not newest or vim.fn.getftime(root .. "/CMakeLists.txt") > vim.fn.getftime(newest) then
-		return nil
-	end
-	local index = read_json(newest)
+	return indexes[#indexes]
+end
+
+--- Whether cmake's answer is current. The project's CMakeLists.txt being newer
+--- means a target may have been added since. Only the root CMakeLists.txt
+--- counts; one in a subdirectory shows up after the next build.
+---@param p CppProject.Run.Project
+---@return boolean
+local function targets_current(p)
+	local index = newest_index(p.build_dir)
+	return index ~= nil and vim.fn.getftime(p.root .. "/CMakeLists.txt") <= vim.fn.getftime(index)
+end
+
+--- The executables cmake last generated for, sorted by name; empty when it
+--- hasn't answered (see targets_current for whether that's still right).
+---@param build_dir string
+---@return CppProject.Run.Target[]
+function M.executables(build_dir)
+	local dir = api_dir(build_dir) .. "/reply/"
+	local newest = newest_index(build_dir)
+	local index = newest and read_json(newest)
 	if not index then
-		return nil
+		return {}
 	end
 	for _, object in ipairs(index.objects or {}) do
 		local model = object.kind == "codemodel" and read_json(dir .. object.jsonFile)
@@ -202,10 +215,41 @@ local function executables(root, build_dir)
 					out[#out + 1] = { name = target.name, path = path }
 				end
 			end
+			table.sort(out, function(a, b) return a.name < b.name end)
 			return out
 		end
 	end
-	return nil
+	return {}
+end
+
+--- The target a Run would use without asking: the chosen one while it still
+--- exists, else the only one.
+---@param targets CppProject.Run.Target[]
+---@param run CppProject.RunSettings
+---@return CppProject.Run.Target?
+function M.default_target(targets, run)
+	for _, t in ipairs(targets) do
+		if t.name == run.target then
+			return t
+		end
+	end
+	return #targets == 1 and targets[1] or nil
+end
+
+--- `input` as an absolute path: relative to the project first, then to nvim's
+--- cwd, which is what command-line completion offers paths relative to.
+---@param root string
+---@param input string
+---@return string
+function M.input_path(root, input)
+	local path = vim.fs.normalize(input)
+	if vim.fn.filereadable(root .. "/" .. path) == 1 then
+		return root .. "/" .. path
+	end
+	if vim.startswith(path, "/") or vim.fn.filereadable(path) == 1 then
+		return vim.fn.fnamemodify(path, ":p")
+	end
+	return root .. "/" .. path -- doesn't exist (yet)
 end
 
 ----------------------------------------------------------------------------------------------------
@@ -291,50 +335,37 @@ function M.build(buf)
 	end
 end
 
---- Ask what to feed the program, then build `target` and run it.
+--- Build `target` and run it, on its input file if it has one.
 ---@param p CppProject.Run.Project
 ---@param target CppProject.Run.Target
-local function ask_input_and_run(p, target)
-	vim.ui.input({
-		prompt = "input file (empty: type it): ",
-		default = last_input[p.root] or "",
-		completion = "file",
-	}, function(v)
-		if not v or busy() then
+local function run_target(p, target)
+	if busy() then
+		return
+	end
+	local cmd = build_command(p) .. " --target " .. utils.shell_escape(target.name)
+		.. " && " .. utils.shell_escape(target.path)
+	local input = (p.run.inputs or {})[target.name]
+	if input then
+		local path = M.input_path(p.root, input)
+		if vim.fn.filereadable(path) == 0 then
+			notify("no such input file: " .. path, vim.log.levels.ERROR)
 			return
 		end
-		last_target[p.root] = target.name
-		last_input[p.root] = v
-
-		local cmd = build_command(p) .. " --target " .. utils.shell_escape(target.name)
-			.. " && " .. utils.shell_escape(target.path)
-		if v ~= "" then
-			local path = vim.fs.normalize(v)
-			-- relative to the project first; completion offers paths relative to nvim's cwd
-			if vim.fn.filereadable(p.root .. "/" .. path) == 1 then
-				path = p.root .. "/" .. path
-			else
-				path = vim.fn.fnamemodify(path, ":p")
-			end
-			if vim.fn.filereadable(path) == 0 then
-				notify("no such file: " .. path, vim.log.levels.ERROR)
-				return
-			end
-			cmd = cmd .. " < " .. utils.shell_escape(path)
-		end
-		job(cmd, p.root, { interactive = v == "" })
-	end)
+		cmd = cmd .. " < " .. utils.shell_escape(path)
+	end
+	job(cmd, p.root, { interactive = not input })
 end
 
 ---@param p CppProject.Run.Project
 local function pick_target_and_run(p)
-	local targets = executables(p.root, p.build_dir)
-	if not targets or #targets == 0 then
+	local targets = M.executables(p.build_dir)
+	if #targets == 0 then
 		notify("no executable targets in " .. p.build_dir, vim.log.levels.WARN)
 		return
 	end
-	if #targets == 1 then
-		return ask_input_and_run(p, targets[1])
+	local target = M.default_target(targets, p.run)
+	if target then
+		return run_target(p, target)
 	end
 	-- last one first, so a repeated run is the first choice
 	table.sort(targets, function(a, b)
@@ -349,7 +380,8 @@ local function pick_target_and_run(p)
 		format_item = function(t) return t.name end,
 	}, function(t)
 		if t then
-			ask_input_and_run(p, t)
+			last_target[p.root] = t.name
+			run_target(p, t)
 		end
 	end)
 end
@@ -363,7 +395,7 @@ function M.run(buf)
 	if not p then
 		return
 	end
-	if configured(p) and executables(p.root, p.build_dir) then
+	if configured(p) and targets_current(p) then
 		pick_target_and_run(p)
 	else
 		configure(p, function() pick_target_and_run(p) end)

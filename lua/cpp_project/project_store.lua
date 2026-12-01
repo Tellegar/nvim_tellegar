@@ -2,7 +2,7 @@
 -- tracked, and the config each one uses. One file for all projects, at
 -- stdpath("state")/cmake_menu/projects.json:
 --
---   { "version": 1, "projects": { "<root>": { selected_config, configs } } }
+--   { "version": 1, "projects": { "<root>": { selected_config, configs, run } } }
 --
 -- Roots are the map keys, so the file stays readable and greppable by hand.
 --

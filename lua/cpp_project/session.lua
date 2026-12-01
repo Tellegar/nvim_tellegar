@@ -13,6 +13,7 @@
 --   session.found_via       -- how cpp_project.find_root arrived at it
 --   session.config          -- the selected CMake.Config ({} when none is picked)
 --   session.configs         -- every config saved for this root
+--   session.run             -- which target to run, and each target's input file
 --
 -- Two things about `config` that the rest of the code depends on:
 --
@@ -47,6 +48,13 @@ M.found_via = nil ---@type CppProject.RootSource?
 M.config = {}
 ---@type CMake.Config[] every config saved for M.root
 M.configs = {}
+
+---@class CppProject.RunSettings
+---@field target string?                  -- nil: the only executable, or ask
+---@field inputs table<string, string>?   -- target -> its stdin file, relative to the root when under it
+
+---@type CppProject.RunSettings saved and loaded together with the configs
+M.run = {}
 
 -- Resolved presets, keyed by "<root>\0<preset name>". A preset resolves to the
 -- same thing until CMakePresets.json changes, and resolving walks the inherits
@@ -101,7 +109,7 @@ end
 ----------------------------------------------------------------------------------------------------
 
 local function clear()
-	M.config, M.configs = {}, {}
+	M.config, M.configs, M.run = {}, {}, {}
 end
 
 --- Load M.root's saved state out of project_store into config/configs,
@@ -126,6 +134,8 @@ function M.reload()
 	for _, c in ipairs(data.configs or {}) do
 		M.configs[#M.configs + 1] = vim.deepcopy(c)
 	end
+
+	M.run = vim.deepcopy(data.run or {})
 
 	local sel = data.selected_config
 	if sel then
@@ -524,6 +534,8 @@ local function entry()
 	return {
 		selected_config = identify(M.config),
 		configs = configs,
+		-- left out when empty: an empty lua table would encode as []
+		run = next(M.run) and M.run or nil,
 	}
 end
 
@@ -537,6 +549,23 @@ function M.save()
 		return false
 	end
 	return project_store.set(assert(M.root), entry())
+end
+
+--- Choose which target Run runs.
+---@param target string? nil goes back to the only executable, or asking
+function M.set_run_target(target)
+	M.run.target = target
+	M.save()
+end
+
+--- Set the file `target` reads on stdin.
+---@param target string
+---@param input string? nil: none, the program reads the terminal
+function M.set_run_input(target, input)
+	local inputs = M.run.inputs or {}
+	inputs[target] = input
+	M.run.inputs = next(inputs) and inputs or nil
+	M.save()
 end
 
 --- "Start tracking this project": write the current root and config into
