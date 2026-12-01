@@ -335,25 +335,63 @@ function M.build(buf)
 	end
 end
 
---- Build `target` and run it, on its input file if it has one.
+--- A target's working directory as an absolute path.
+---@param root string
+---@param settings CppProject.TargetSettings
+---@return string
+function M.cwd_path(root, settings)
+	local cwd = settings.cwd and vim.fs.normalize(settings.cwd)
+	if not cwd then
+		return root
+	end
+	return vim.startswith(cwd, "/") and cwd or vim.fs.normalize(root .. "/" .. cwd)
+end
+
+--- The commands a Run chains with `&&`: build the target, then run it with its
+--- settings. Also what the Target tab previews.
+---@param root string
+---@param build_dir string
+---@param target CppProject.Run.Target
+---@param settings CppProject.TargetSettings
+---@return string[]
+function M.run_commands(root, build_dir, target, settings)
+	local out = {
+		"cmake --build " .. utils.shell_escape(build_dir) .. " --target " .. utils.shell_escape(target.name),
+	}
+	if settings.cwd then
+		out[#out + 1] = "cd " .. utils.shell_escape(M.cwd_path(root, settings))
+	end
+	local parts = {}
+	for _, v in ipairs(settings.env or {}) do
+		parts[#parts + 1] = v.name .. "=" .. utils.shell_escape(v.value)
+	end
+	parts[#parts + 1] = utils.shell_escape(target.path)
+	parts[#parts + 1] = settings.args
+	if settings.input then
+		parts[#parts + 1] = "< " .. utils.shell_escape(M.input_path(root, settings.input))
+	end
+	out[#out + 1] = table.concat(parts, " ")
+	return out
+end
+
+--- Build `target` and run it with its settings.
 ---@param p CppProject.Run.Project
 ---@param target CppProject.Run.Target
 local function run_target(p, target)
 	if busy() then
 		return
 	end
-	local cmd = build_command(p) .. " --target " .. utils.shell_escape(target.name)
-		.. " && " .. utils.shell_escape(target.path)
-	local input = (p.run.inputs or {})[target.name]
-	if input then
-		local path = M.input_path(p.root, input)
-		if vim.fn.filereadable(path) == 0 then
-			notify("no such input file: " .. path, vim.log.levels.ERROR)
-			return
-		end
-		cmd = cmd .. " < " .. utils.shell_escape(path)
+	local settings = (p.run.targets or {})[target.name] or {}
+	if settings.input and vim.fn.filereadable(M.input_path(p.root, settings.input)) == 0 then
+		notify("no such input file: " .. M.input_path(p.root, settings.input), vim.log.levels.ERROR)
+		return
 	end
-	job(cmd, p.root, { interactive = not input })
+	if vim.fn.isdirectory(M.cwd_path(p.root, settings)) == 0 then
+		notify("no such working dir: " .. M.cwd_path(p.root, settings), vim.log.levels.ERROR)
+		return
+	end
+	local cmd = table.concat(M.run_commands(p.root, p.build_dir, target, settings), " && ")
+	job(cmd, p.root, { interactive = not settings.input })
 end
 
 ---@param p CppProject.Run.Project

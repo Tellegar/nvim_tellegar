@@ -22,6 +22,7 @@ local M = {}
 M.tabs = {
 	{ name = "Project",   modname = "cmake_menu.tab_project" },
 	{ name = "Configure", modname = "cmake_menu.tab_configure" },
+	{ name = "Target",    modname = "cmake_menu.tab_target" },
 	{ name = "Roots",     modname = "cmake_menu.tab_roots" },
 }
 

@@ -13,7 +13,7 @@
 --   session.found_via       -- how cpp_project.find_root arrived at it
 --   session.config          -- the selected CMake.Config ({} when none is picked)
 --   session.configs         -- every config saved for this root
---   session.run             -- which target to run, and each target's input file
+--   session.run             -- which target to run, and each target's settings
 --
 -- Two things about `config` that the rest of the code depends on:
 --
@@ -49,9 +49,16 @@ M.config = {}
 ---@type CMake.Config[] every config saved for M.root
 M.configs = {}
 
+--- How one target is run. Every field unset is the plain case.
+---@class CppProject.TargetSettings
+---@field args string?       -- as typed in a shell, quoting included
+---@field input string?      -- stdin file, relative to the root when under it
+---@field cwd string?        -- working directory, likewise; nil is the root
+---@field env CMake.Define[]? -- environment variables to set
+
 ---@class CppProject.RunSettings
----@field target string?                  -- nil: the only executable, or ask
----@field inputs table<string, string>?   -- target -> its stdin file, relative to the root when under it
+---@field target string?     -- nil: the only executable, or ask
+---@field targets table<string, CppProject.TargetSettings>?
 
 ---@type CppProject.RunSettings saved and loaded together with the configs
 M.run = {}
@@ -136,6 +143,12 @@ function M.reload()
 	end
 
 	M.run = vim.deepcopy(data.run or {})
+	-- saved before targets had more than an input file
+	for name, input in pairs(M.run.inputs or {}) do
+		M.run.targets = M.run.targets or {}
+		M.run.targets[name] = M.run.targets[name] or { input = input }
+	end
+	M.run.inputs = nil
 
 	local sel = data.selected_config
 	if sel then
@@ -558,13 +571,27 @@ function M.set_run_target(target)
 	M.save()
 end
 
---- Set the file `target` reads on stdin.
----@param target string
----@param input string? nil: none, the program reads the terminal
-function M.set_run_input(target, input)
-	local inputs = M.run.inputs or {}
-	inputs[target] = input
-	M.run.inputs = next(inputs) and inputs or nil
+--- `name`'s settings, `{}` when it has none. Read-only: edit_target() is what
+--- changes them.
+---@param name string
+---@return CppProject.TargetSettings
+function M.target_settings(name)
+	return (M.run.targets or {})[name] or {}
+end
+
+--- Mutate `name`'s settings and save. A target left without any is dropped, so
+--- no empty tables are stored (they would encode as []).
+---@param name string
+---@param fn fun(settings: CppProject.TargetSettings)
+function M.edit_target(name, fn)
+	local targets = M.run.targets or {}
+	local settings = targets[name] or {}
+	fn(settings)
+	if settings.env and #settings.env == 0 then
+		settings.env = nil
+	end
+	targets[name] = next(settings) and settings or nil
+	M.run.targets = next(targets) and targets or nil
 	M.save()
 end
 

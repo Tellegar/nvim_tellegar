@@ -28,7 +28,7 @@ local M = {}
 --   sel       - current selection index
 --   dd_root   - expansion bool for the source-root dropdown (the anchor row and
 --               its toggle action are rendered below, in the tab itself).
---   dd_target - expansion bool for the run-target dropdown (see body_items_run_settings).
+--   dd_target - expansion bool for the run-target dropdown (see body_item_run_target).
 --   dd_config - expansion bool for the config-picker dropdown (see body_item_config).
 local state = {
 	sel = 1,
@@ -203,11 +203,11 @@ local function body_items_run(r, m)
 	end
 end
 
---- What Run uses, so that Run itself asks nothing: the target (only a choice
---- when the project has several executables) and the file that target reads on
---- stdin. Saved with the project, like the config.
+--- The target Run uses, so that Run itself asks nothing: only a choice when the
+--- project has several executables. How a target is run (arguments, input file,
+--- ...) is the Target tab's. Saved with the project, like the config.
 ---@param r CMenu.Render
-local function body_items_run_settings(r)
+local function body_item_run_target(r)
 	local targets = runner.executables(assert(project.build_dir()))
 	local target = runner.default_target(targets, project.run)
 
@@ -221,11 +221,21 @@ local function body_items_run_settings(r)
 	r:item_begin()
 	r:line2{ "  target", { fill=true }, { text=label, hl=hl } }
 	r:item_end()
+	-- scheduled: opening a tab replaces this float, and the <CR> mapping still
+	-- re-renders the old one after dispatch returns
+	local function open_target_tab()
+		vim.schedule(function() tabs.open("Target") end)
+	end
 	if #targets > 1 then
 		acts:set{
 			{ key="<CR>", desc="pick",  action=function() state.dd_target = not state.dd_target end },
 			{ key="x",    desc="unset", action=function() project.set_run_target(nil) end },
 		}
+	end
+	if #targets > 0 then
+		acts:set{ key="<S-CR>", desc="configure", action=open_target_tab }
+	end
+	if #targets > 1 then
 		dropdown.render{
 			state = state,
 			open = "dd_target",
@@ -238,32 +248,12 @@ local function body_items_run_settings(r)
 		}
 	end
 
-	if not target then
-		return
+	if #targets > 0 then
+		r:item_begin()
+		r:line2{ "  ", { text="target settings", hl=HL.Action }, { fill=true }, { text="Target tab", hl=HL.Dim } }
+		r:item_end()
+		acts:set{ key="<CR>", desc="open", action=open_target_tab }
 	end
-	local input = (project.run.inputs or {})[target.name]
-	local missing = input and vim.fn.filereadable(runner.input_path(project.root, input)) == 0
-	r:item_begin()
-	r:line2{
-		"  input file",
-		{ fill=true },
-		{ text=input or "(none, typed)", hl=missing and HL.Error or input and HL.Value or HL.Dim },
-	}
-	r:item_end()
-	acts:set{
-		{ key="<CR>", desc="edit", action=function()
-			vim.ui.input({
-				prompt = target.name .. " input file: ",
-				default = input or "",
-				completion = "file",
-			}, function(v)
-				if not v then return end
-				project.set_run_input(target.name,
-					v ~= "" and utils.relative_to(project.root, runner.input_path(project.root, v)) or nil)
-			end)
-		end },
-		{ key="x", desc="clear", action=function() project.set_run_input(target.name, nil) end },
-	}
 end
 
 --- The lsp row: a deliberate, explicit start/stop rather than an autostart, so
@@ -505,7 +495,7 @@ local function render(m)
 		body_item_config(r)
 		if project.build_dir() then
 			body_items_run(r, m)
-			body_items_run_settings(r)
+			body_item_run_target(r)
 			r:line("")
 			body_item_start_lsp(r)
 			body_items_lsp_buffers(r, m)
