@@ -168,15 +168,23 @@ end
 ---@field name string
 ---@field path string absolute path of the executable
 
---- The executables cmake last generated for, or nil when it hasn't answered.
+--- The executables cmake last generated for, or nil when it hasn't answered or
+--- the project's CMakeLists.txt is newer than the answer (a target added since).
+--- Only the root CMakeLists.txt counts; one in a subdirectory shows up after the
+--- next build.
+---@param root string
 ---@param build_dir string
 ---@return CppProject.Run.Target[]?
-local function executables(build_dir)
+local function executables(root, build_dir)
 	local dir = api_dir(build_dir) .. "/reply/"
 	-- cmake names the index so that the newest sorts last
 	local indexes = vim.fn.glob(dir .. "index-*.json", true, true)
 	table.sort(indexes)
-	local index = indexes[#indexes] and read_json(indexes[#indexes])
+	local newest = indexes[#indexes]
+	if not newest or vim.fn.getftime(root .. "/CMakeLists.txt") > vim.fn.getftime(newest) then
+		return nil
+	end
+	local index = read_json(newest)
 	if not index then
 		return nil
 	end
@@ -320,7 +328,7 @@ end
 
 ---@param p CppProject.Run.Project
 local function pick_target_and_run(p)
-	local targets = executables(p.build_dir)
+	local targets = executables(p.root, p.build_dir)
 	if not targets or #targets == 0 then
 		notify("no executable targets in " .. p.build_dir, vim.log.levels.WARN)
 		return
@@ -347,14 +355,15 @@ local function pick_target_and_run(p)
 end
 
 --- Build one executable and run it. Configures first when cmake hasn't told us
---- the targets yet: never configured, or configured outside nvim.
+--- the current targets: never configured, configured outside nvim, or
+--- CMakeLists.txt edited since.
 ---@param buf integer
 function M.run(buf)
 	local p = not busy() and snapshot(buf)
 	if not p then
 		return
 	end
-	if configured(p) and executables(p.build_dir) then
+	if configured(p) and executables(p.root, p.build_dir) then
 		pick_target_and_run(p)
 	else
 		configure(p, function() pick_target_and_run(p) end)
