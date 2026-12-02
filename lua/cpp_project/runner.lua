@@ -14,6 +14,10 @@
 -- than killing a program the user may still be talking to. "q" in the split
 -- closes it, and stops its job if it's still running.
 --
+-- Output goes to a plain buffer, exactly as written: a terminal buffer stores
+-- what's on screen, so a line longer than the window comes back as several
+-- lines. Only a program you type input into gets a terminal, which it needs.
+--
 -- Typing into a program puts the split in terminal mode, where every key goes
 -- to the program. <Esc> leaves it (these programs read text, they don't need
 -- the key), and so does the program ending, so "q" and window moves work.
@@ -87,17 +91,56 @@ local function open_split()
 	else
 		term.win = vim.api.nvim_open_win(buf, false, { split = "below", win = -1, height = HEIGHT })
 	end
+	-- output as it is: wrapped on screen only, nothing drawn into it
+	for option, value in pairs({ wrap = true, linebreak = false, list = false, number = false,
+		relativenumber = false, spell = false, signcolumn = "no" }) do
+		vim.api.nvim_set_option_value(option, value, { win = term.win, scope = "local" })
+	end
 	if old and vim.api.nvim_buf_is_valid(old) then
 		vim.api.nvim_buf_delete(old, { force = true })
 	end
 	term.buf = buf
 	vim.keymap.set("n", "q", function()
+		-- deleting a terminal buffer ends its job, a plain one's needs stopping
+		if vim.b[buf].cmake_job then
+			pcall(vim.fn.jobstop, vim.b[buf].cmake_job)
+		end
 		if vim.api.nvim_buf_is_valid(buf) then
-			vim.api.nvim_buf_delete(buf, { force = true }) -- also ends the job
+			vim.api.nvim_buf_delete(buf, { force = true })
 		end
 	end, { buffer = buf, nowait = true, desc = "close (stops the job)" })
 	vim.keymap.set("t", "<Esc>", [[<C-\><C-n>]], { buffer = buf, nowait = true, desc = "stop typing into the program" })
 	return buf
+end
+
+--- Append a job's output to `buf`. `data` is what on_stdout hands over: its
+--- first item continues the last line, each further item starts a new one. A
+--- window showing the end keeps showing it.
+---@param buf integer
+---@param data string[]
+local function append(buf, data)
+	if not vim.api.nvim_buf_is_valid(buf) then
+		return
+	end
+	local follow = {}
+	local last = vim.api.nvim_buf_line_count(buf)
+	for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+		if vim.api.nvim_win_get_cursor(win)[1] == last then
+			follow[#follow + 1] = win
+		end
+	end
+	local tail = vim.api.nvim_buf_get_lines(buf, -2, -1, false)[1] or ""
+	local lines = vim.deepcopy(data)
+	lines[1] = tail .. lines[1]
+	for i, l in ipairs(lines) do
+		lines[i] = l:gsub("\r$", "")
+	end
+	vim.bo[buf].modifiable = true
+	vim.api.nvim_buf_set_lines(buf, -2, -1, false, lines)
+	vim.bo[buf].modifiable = false
+	for _, win in ipairs(follow) do
+		vim.api.nvim_win_set_cursor(win, { vim.api.nvim_buf_line_count(buf), 0 })
+	end
 end
 
 ---@class CppProject.Run.JobOpts
@@ -113,37 +156,50 @@ local function job(cmd, root, opts)
 	opts = opts or {}
 	local before = vim.api.nvim_get_current_win()
 	local buf = open_split()
-	-- a terminal job takes over the *current* buffer
-	vim.api.nvim_set_current_win(term.win)
 	local id
-	id = vim.fn.jobstart(cmd, {
-		term = true,
-		cwd = root,
-		on_exit = function(_, code)
-			if term.job == id then
-				term.job = nil
-			end
-			vim.schedule(function()
+	local function on_exit(_, code)
+		if term.job == id then
+			term.job = nil
+		end
+		vim.schedule(function()
+			if not opts.interactive then
+				-- what a terminal would say
+				append(buf, { "", "[Process exited " .. code .. "]" })
+			elseif vim.api.nvim_get_current_buf() == buf and vim.fn.mode() == "t" then
 				-- otherwise the next key would close the split, output and all
-				if vim.api.nvim_get_current_buf() == buf and vim.fn.mode() == "t" then
-					vim.cmd.stopinsert()
-				end
-			end)
-			if opts.on_exit then
-				-- out of the exit callback, where the terminal is still closing
-				vim.schedule(function() opts.on_exit(code) end)
+				vim.cmd.stopinsert()
 			end
-		end,
-	})
+		end)
+		if opts.on_exit then
+			vim.schedule(function() opts.on_exit(code) end)
+		end
+	end
+
+	if opts.interactive then
+		-- a terminal job takes over the *current* buffer
+		vim.api.nvim_set_current_win(term.win)
+		id = vim.fn.jobstart(cmd, { term = true, cwd = root, on_exit = on_exit })
+	else
+		vim.bo[buf].modifiable = false
+		local function out(_, data)
+			vim.schedule(function() append(buf, data) end)
+		end
+		-- still a pty, so the program writes as it would to a terminal: line by
+		-- line, its errors in order with the rest. TERM=dumb keeps colours and
+		-- progress redraws out of the text.
+		id = vim.fn.jobstart(cmd, { cwd = root, pty = true, env = { TERM = "dumb" },
+			on_stdout = out, on_exit = on_exit })
+	end
 	if id <= 0 then
 		notify("could not start: " .. cmd, vim.log.levels.ERROR)
 		vim.api.nvim_set_current_win(before)
 		return
 	end
 	term.job = id
-	-- a terminal window only follows its output while the cursor is on the last line
-	vim.cmd("normal! G")
+	vim.b[buf].cmake_job = id
 	if opts.interactive then
+		-- a terminal window only follows its output while the cursor is on the last line
+		vim.cmd("normal! G")
 		vim.cmd.startinsert()
 	elseif before ~= term.win and vim.api.nvim_win_is_valid(before) then
 		vim.api.nvim_set_current_win(before)
