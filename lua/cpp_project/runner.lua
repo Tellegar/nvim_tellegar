@@ -17,11 +17,13 @@
 -- Output goes to a plain buffer, exactly as written: a terminal buffer stores
 -- what's on screen, so a line longer than the window comes back as several
 -- lines. Only a program you type input into gets a terminal, which it needs.
+-- Colours are kept (see env_colour) and shown as highlights (cpp_project.ansi).
 --
 -- Typing into a program puts the split in terminal mode, where every key goes
 -- to the program. <Esc> leaves it (these programs read text, they don't need
 -- the key), and so does the program ending, so "q" and window moves work.
 
+local ansi = require("cpp_project.ansi")
 local clangd = require("cpp_project.clangd")
 local cmake = require("cpp_project.cmake")
 local session = require("cpp_project.session")
@@ -113,15 +115,23 @@ local function open_split()
 	return buf
 end
 
+local ns = vim.api.nvim_create_namespace("cpp_project.runner")
+local parsers = {} ---@type table<integer, CppProject.AnsiParser>
+
 --- Append a job's output to `buf`. `data` is what on_stdout hands over: its
---- first item continues the last line, each further item starts a new one. A
---- window showing the end keeps showing it.
+--- items joined with "\n" are the chunk of output, the first continuing the
+--- last line. Colour codes become highlights. A window showing the end keeps
+--- showing it.
 ---@param buf integer
 ---@param data string[]
 local function append(buf, data)
 	if not vim.api.nvim_buf_is_valid(buf) then
+		parsers[buf] = nil
 		return
 	end
+	parsers[buf] = parsers[buf] or ansi.new()
+	local lines, marks = parsers[buf]:feed(table.concat(data, "\n"))
+
 	local follow = {}
 	local last = vim.api.nvim_buf_line_count(buf)
 	for _, win in ipairs(vim.fn.win_findbuf(buf)) do
@@ -129,19 +139,30 @@ local function append(buf, data)
 			follow[#follow + 1] = win
 		end
 	end
-	local tail = vim.api.nvim_buf_get_lines(buf, -2, -1, false)[1] or ""
-	local lines = vim.deepcopy(data)
-	lines[1] = tail .. lines[1]
-	for i, l in ipairs(lines) do
-		lines[i] = l:gsub("\r$", "")
-	end
+	local tail = #(vim.api.nvim_buf_get_lines(buf, last - 1, last, false)[1] or "")
 	vim.bo[buf].modifiable = true
-	vim.api.nvim_buf_set_lines(buf, -2, -1, false, lines)
+	-- set_text, not set_lines: replacing the last line would drop its highlights
+	vim.api.nvim_buf_set_text(buf, last - 1, tail, last - 1, tail, lines)
 	vim.bo[buf].modifiable = false
+	for _, m in ipairs(marks) do
+		local row = last - 1 + m.line - 1
+		local shift = m.line == 1 and tail or 0
+		vim.api.nvim_buf_set_extmark(buf, ns, row, m.col + shift, { end_col = m.end_col + shift, hl_group = m.hl })
+	end
 	for _, win in ipairs(follow) do
 		vim.api.nvim_win_set_cursor(win, { vim.api.nvim_buf_line_count(buf), 0 })
 	end
 end
+
+--- Environment for a job that isn't in a terminal: still told to colour its
+--- output. Compilers colour only when cmake passes them the flag, which it
+--- does once CMAKE_COLOR_DIAGNOSTICS was set at a configure (and then keeps it
+--- in the cache); ninja strips colours from a non-terminal unless forced.
+local env_colour = {
+	TERM = "dumb", -- no progress redraws, no cursor movement
+	CLICOLOR_FORCE = "1",
+	CMAKE_COLOR_DIAGNOSTICS = "ON",
+}
 
 ---@class CppProject.Run.JobOpts
 ---@field interactive boolean?          -- focus the split and type into it
@@ -185,9 +206,8 @@ local function job(cmd, root, opts)
 			vim.schedule(function() append(buf, data) end)
 		end
 		-- still a pty, so the program writes as it would to a terminal: line by
-		-- line, its errors in order with the rest. TERM=dumb keeps colours and
-		-- progress redraws out of the text.
-		id = vim.fn.jobstart(cmd, { cwd = root, pty = true, env = { TERM = "dumb" },
+		-- line, its errors in order with the rest
+		id = vim.fn.jobstart(cmd, { cwd = root, pty = true, env = env_colour,
 			on_stdout = out, on_exit = on_exit })
 	end
 	if id <= 0 then
