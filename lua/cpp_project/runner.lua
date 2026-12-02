@@ -18,7 +18,6 @@
 -- to the program. <Esc> leaves it (these programs read text, they don't need
 -- the key), and so does the program ending, so "q" and window moves work.
 
-
 local clangd = require("cpp_project.clangd")
 local cmake = require("cpp_project.cmake")
 local session = require("cpp_project.session")
@@ -33,6 +32,7 @@ local HEIGHT = 12
 ---@field root string
 ---@field build_dir string   -- absolute
 ---@field run CppProject.RunSettings
+---@field config CMake.Config -- what the configure command passes
 ---@field configure string   -- the configure command, exactly as the Configure tab previews it
 
 -- The target last picked from the question, offered first the next time. In
@@ -57,6 +57,7 @@ local function snapshot(buf)
 		root = session.root,
 		build_dir = build_dir,
 		run = vim.deepcopy(session.run),
+		config = session.command_config(),
 		configure = cmake.command(session.command_config()),
 	}
 end
@@ -303,10 +304,70 @@ local function configure(p, on_success)
 	})
 end
 
+--- `build_dir`'s CMakeCache.txt as name -> value, or nil when there is none.
+---@param build_dir string
+---@return table<string, string>?
+local function read_cache(build_dir)
+	local ok, lines = pcall(vim.fn.readfile, build_dir .. "/CMakeCache.txt")
+	if not ok then
+		return nil
+	end
+	local cache = {}
+	for _, line in ipairs(lines) do
+		local name, value = line:match("^([%w_%-]+):[%w]+=(.*)$")
+		if name then
+			cache[name] = value
+		end
+	end
+	return cache
+end
+
+--- Whether the cache holds `want` for a variable: as is, or as the path a
+--- program name or relative path resolves to (CMAKE_CXX_COMPILER=clang++ is
+--- cached as /usr/bin/clang++).
+---@param have string?
+---@param want string
+---@return boolean
+local function same_value(have, want)
+	if have == nil then
+		return false
+	end
+	if have == want then
+		return true
+	end
+	local exe = vim.fn.exepath(want)
+	return (exe ~= "" and vim.fs.normalize(exe) == have)
+end
+
+--- Whether `build_dir` was configured, and with `config`'s settings:
+---   "none"  - never configured
+---   "stale" - configured, but the generator or a -D value differs from the
+---             config now (edited in the Configure tab since)
+---   "ok"
+--- Values a preset supplies aren't compared; cmake re-reads the preset itself.
+---@param build_dir string
+---@param config CMake.Config as session.command_config() gives it
+---@return "none"|"stale"|"ok"
+function M.configure_state(build_dir, config)
+	local cache = read_cache(build_dir)
+	if not cache then
+		return "none"
+	end
+	if config.generator and cache.CMAKE_GENERATOR ~= config.generator then
+		return "stale"
+	end
+	for _, d in ipairs(config.defines or {}) do
+		if not same_value(cache[d.name], d.value) then
+			return "stale"
+		end
+	end
+	return "ok"
+end
+
 ---@param p CppProject.Run.Project
 ---@return boolean
 local function configured(p)
-	return vim.fn.filereadable(p.build_dir .. "/CMakeCache.txt") == 1
+	return M.configure_state(p.build_dir, p.config) == "ok"
 end
 
 ---@param p CppProject.Run.Project
@@ -402,7 +463,14 @@ local function run_target(p, target)
 		notify("no such working dir: " .. M.cwd_path(p.root, settings), vim.log.levels.ERROR)
 		return
 	end
-	local cmd = table.concat(M.run_commands(p.root, p.build_dir, target, settings), " && ")
+	local commands = M.run_commands(p.root, p.build_dir, target, settings)
+	-- a line where the program starts: without it, one waiting for typed input
+	-- looks like a build that never finishes
+	local banner = settings.input
+		and ("-- " .. target.name .. " < " .. settings.input .. " --")
+		or ("-- " .. target.name .. ": type its input, Ctrl+D to end, Esc to stop typing --")
+	table.insert(commands, #commands, "printf '\\n%s\\n' " .. utils.shell_escape(banner))
+	local cmd = table.concat(commands, " && ")
 	job(cmd, p.root, { interactive = not settings.input })
 end
 

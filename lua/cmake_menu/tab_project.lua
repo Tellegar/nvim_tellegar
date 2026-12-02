@@ -38,6 +38,8 @@ local state = {
 }
 -- the current frame's action map; persists across renders
 local acts = actions.new()
+-- the open float, for actions that close it before acting
+local float_of_menu ---@type CMenu.Float
 
 --- <C-s>'s handler: "start tracking this project" - write the current root and
 --- config into project_store, which is also what puts the root into
@@ -159,13 +161,36 @@ local function body_item_config(r)
 		hl = HL.Value
 	end
 
+	-- the build dir's state, so it's plain when Configure is due
+	local status, status_hl = nil, HL.Dim
+	local build_dir = project.build_dir()
+	if build_dir then
+		local cfg_state = runner.configure_state(build_dir, project.command_config())
+		status = ({ none = "not configured", stale = "needs reconfigure", ok = "configured" })[cfg_state]
+		status_hl = cfg_state == "ok" and HL.Dim or HL.Error
+	end
+
 	r:item_begin()
-	r:line2{ "config", { fill=true }, { text=label, hl=hl } }
+	r:line2{
+		{ text="Configure", hl=HL.Action },
+		{ fill=true },
+		{ text=label, hl=hl },
+		{ text=status and "  (" .. status .. ")" or "", hl=status_hl },
+	}
 	r:item_end()
+	if build_dir then
+		acts:set{ key="<CR>", desc="configure", action=function()
+			-- see body_items_run for why this is scheduled
+			vim.schedule(function()
+				float_of_menu:close()
+				runner.configure(session.buf)
+			end)
+		end }
+	end
 	acts:set{
-		{ key="<CR>",   desc="pick",      action=function() state.dd_config = not state.dd_config end },
-		{ key="x",      desc="unset",     action=function() project.unselect() end },
-		{ key="<S-CR>", desc="configure", action=function() tabs.open("Configure") end },
+		{ key="p",      desc="pick config", action=function() state.dd_config = not state.dd_config end },
+		{ key="x",      desc="unset",       action=function() project.unselect() end },
+		{ key="<S-CR>", desc="settings",    action=function() tabs.open("Configure") end },
 	}
 	dropdown.render{
 		state = state,
@@ -187,7 +212,6 @@ end
 ---@param m CMenu.Float
 local function body_items_run(r, m)
 	for _, item in ipairs{
-		{ label="Configure", desc="configure", run=runner.configure },
 		{ label="Build",     desc="build",     run=runner.build },
 		{ label="Run",       desc="build and run", run=runner.run },
 	} do
@@ -232,8 +256,10 @@ local function body_item_run_target(r)
 			{ key="x",    desc="unset", action=function() project.set_run_target(nil) end },
 		}
 	end
-	if #targets > 0 then
-		acts:set{ key="<S-CR>", desc="configure", action=open_target_tab }
+	if #targets == 1 then
+		acts:set{ key="<CR>", desc="settings", action=open_target_tab }
+	elseif #targets > 1 then
+		acts:set{ key="<S-CR>", desc="settings", action=open_target_tab }
 	end
 	if #targets > 1 then
 		dropdown.render{
@@ -246,13 +272,6 @@ local function body_item_run_target(r)
 				ctx.close()
 			end,
 		}
-	end
-
-	if #targets > 0 then
-		r:item_begin()
-		r:line2{ "  ", { text="target settings", hl=HL.Action }, { fill=true }, { text="Target tab", hl=HL.Dim } }
-		r:item_end()
-		acts:set{ key="<CR>", desc="open", action=open_target_tab }
 	end
 end
 
@@ -462,6 +481,7 @@ function M.open()
 		m:render()
 	end
 	m = float.open{ render = render }
+	float_of_menu = m
 	m:map{
 		{ lhs="j",      rhs=function() move(1) end },
 		{ lhs="k",      rhs=function() move(-1) end },
@@ -469,6 +489,7 @@ function M.open()
 		{ lhs="<Up>",   rhs=function() move(-1) end },
 		{ lhs="<CR>",   rhs=function() acts:dispatch(state.sel, "<CR>"); m:render() end },
 		{ lhs="x",      rhs=function() acts:dispatch(state.sel, "x"); m:render() end },
+		{ lhs="p",      rhs=function() acts:dispatch(state.sel, "p"); m:render() end },
 		-- no m:render() after: the config item's <S-CR> handler switches tabs,
 		-- which replaces this float outright (float.open is a singleton) - `m`
 		-- is the old, now-closed one by the time dispatch returns.
