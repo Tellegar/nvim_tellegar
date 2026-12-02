@@ -165,7 +165,7 @@ local function body_item_config(r)
 	local status, status_hl = nil, HL.Dim
 	local build_dir = project.build_dir()
 	if build_dir then
-		local cfg_state = runner.configure_state(build_dir, project.command_config())
+		local cfg_state = runner.configure_state(project.root, build_dir, project.command_config())
 		status = ({ none = "not configured", stale = "needs reconfigure", ok = "configured" })[cfg_state]
 		status_hl = cfg_state == "ok" and HL.Dim or HL.Error
 	end

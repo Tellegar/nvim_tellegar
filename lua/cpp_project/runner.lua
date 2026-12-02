@@ -158,15 +158,18 @@ local function api_dir(build_dir)
 	return build_dir .. "/.cmake/api/v1"
 end
 
---- Ask cmake to describe the targets the next time it generates. An empty
---- query file is the whole request (see cmake-file-api(7)); cmake answers it
---- from then on, so this is only ever needed once per build dir.
+--- Ask cmake to describe the targets, and the files it read to get them, the
+--- next time it generates. An empty query file is the whole request (see
+--- cmake-file-api(7)); cmake answers it from then on, so this is only ever
+--- needed once per build dir.
 ---@param build_dir string
 local function request_targets(build_dir)
 	local dir = api_dir(build_dir) .. "/query"
 	vim.fn.mkdir(dir, "p")
-	if vim.fn.filereadable(dir .. "/codemodel-v2") == 0 then
-		vim.fn.writefile({}, dir .. "/codemodel-v2")
+	for _, kind in ipairs({ "codemodel-v2", "cmakeFiles-v1" }) do
+		if vim.fn.filereadable(dir .. "/" .. kind) == 0 then
+			vim.fn.writefile({}, dir .. "/" .. kind)
+		end
 	end
 end
 
@@ -193,14 +196,64 @@ local function newest_index(build_dir)
 	return indexes[#indexes]
 end
 
---- Whether cmake's answer is current. The project's CMakeLists.txt being newer
---- means a target may have been added since. Only the root CMakeLists.txt
---- counts; one in a subdirectory shows up after the next build.
+---@param path string
+---@return number? seconds, with the fraction; nil when there's no such file
+local function mtime(path)
+	local st = vim.uv.fs_stat(path)
+	return st and st.mtime.sec + st.mtime.nsec / 1e9 or nil
+end
+
+--- The project's own CMake files, as cmake listed them the last time it
+--- generated: every CMakeLists.txt and included .cmake file, not cmake's own
+--- modules nor ones it generated. Falls back to the root CMakeLists.txt when
+--- cmake hasn't answered that question (yet).
+---@param root string
+---@param build_dir string
+---@return string[]
+local function cmake_inputs(root, build_dir)
+	local dir = api_dir(build_dir) .. "/reply/"
+	local newest = newest_index(build_dir)
+	local index = newest and read_json(newest)
+	for _, object in ipairs(index and index.objects or {}) do
+		local files = object.kind == "cmakeFiles" and read_json(dir .. object.jsonFile)
+		if files then
+			local out = {}
+			for _, input in ipairs(files.inputs or {}) do
+				if not (input.isExternal or input.isCMake or input.isGenerated) then
+					local path = input.path
+					out[#out + 1] = vim.startswith(path, "/") and path or files.paths.source .. "/" .. path
+				end
+			end
+			return out
+		end
+	end
+	return { root .. "/CMakeLists.txt" }
+end
+
+--- Whether a CMake file of the project changed after cmake last generated the
+--- build dir: a build would regenerate it by itself, but until then the target
+--- list and clangd's compile database are out of date.
+---@param root string
+---@param build_dir string
+---@return boolean
+function M.cmake_files_changed(root, build_dir)
+	local generated = math.max(
+		mtime(newest_index(build_dir) or "") or 0,
+		mtime(build_dir .. "/build.ninja") or 0,
+		mtime(build_dir .. "/Makefile") or 0)
+	for _, path in ipairs(cmake_inputs(root, build_dir)) do
+		if (mtime(path) or 0) > generated then
+			return true
+		end
+	end
+	return false
+end
+
+--- Whether cmake's list of targets is current.
 ---@param p CppProject.Run.Project
 ---@return boolean
 local function targets_current(p)
-	local index = newest_index(p.build_dir)
-	return index ~= nil and vim.fn.getftime(p.root .. "/CMakeLists.txt") <= vim.fn.getftime(index)
+	return newest_index(p.build_dir) ~= nil and not M.cmake_files_changed(p.root, p.build_dir)
 end
 
 --- The executables cmake last generated for, sorted by name; empty when it
@@ -342,13 +395,15 @@ end
 --- Whether `build_dir` was configured, and with `config`'s settings:
 ---   "none"  - never configured
 ---   "stale" - configured, but the generator or a -D value differs from the
----             config now (edited in the Configure tab since)
+---             config now (edited in the Configure tab since), or a CMake file
+---             of the project changed after cmake last generated
 ---   "ok"
 --- Values a preset supplies aren't compared; cmake re-reads the preset itself.
+---@param root string
 ---@param build_dir string
 ---@param config CMake.Config as session.command_config() gives it
 ---@return "none"|"stale"|"ok"
-function M.configure_state(build_dir, config)
+function M.configure_state(root, build_dir, config)
 	local cache = read_cache(build_dir)
 	if not cache then
 		return "none"
@@ -361,13 +416,16 @@ function M.configure_state(build_dir, config)
 			return "stale"
 		end
 	end
+	if M.cmake_files_changed(root, build_dir) then
+		return "stale"
+	end
 	return "ok"
 end
 
 ---@param p CppProject.Run.Project
 ---@return boolean
 local function configured(p)
-	return M.configure_state(p.build_dir, p.config) == "ok"
+	return M.configure_state(p.root, p.build_dir, p.config) == "ok"
 end
 
 ---@param p CppProject.Run.Project
