@@ -54,7 +54,7 @@ M.configs = {}
 ---@field args string?       -- as typed in a shell, quoting included
 ---@field input_from ("typed"|"file"|"text")? -- where stdin comes from; nil: the file if one is set, else typed
 ---@field input string?      -- stdin file, relative to the root when under it
----@field input_text string? -- stdin as text kept here, lines joined with "\n"
+---@field input_text string? -- stdin as text kept here, lines joined with "\n"; "" is empty input, nil none
 ---@field cwd string?        -- working directory, likewise; nil is the root
 ---@field env CMake.Define[]? -- environment variables to set
 

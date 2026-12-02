@@ -24,14 +24,17 @@ local M = {}
 -- Tab state, passed by reference into the dropdown (see cmake_menu.dropdown).
 --   sel       - current selection index
 --   dd_target - expansion bool for the target dropdown
+--   dd_input  - expansion bool for the input-source dropdown
 --   shown     - name of the target shown, per root
 local state = {
 	sel = 1,
 	dd_target = false,
+	dd_input = false,
 	shown = {}, ---@type table<string, string>
 }
 local acts = actions.new()
 local set_source_after
+local edit_field
 
 --- The target to show: the one picked here, else the one Run uses, else the first.
 ---@param targets CppProject.Run.Target[]
@@ -123,6 +126,39 @@ local FIELDS = {
 		missing = function(s) return vim.fn.isdirectory(runner.cwd_path(project.root, s)) == 0 end },
 }
 
+---@param name string target
+---@param field CMenu.TargetField
+---@param v string? nil clears it
+local function set_field(name, field, v)
+	project.edit_target(name, function(s)
+		local was = runner.input_source(s)
+		s[field.key] = v
+		if field.after then
+			field.after(s, v, was)
+		end
+	end)
+end
+
+--- Ask for `field`'s new value; entering nothing clears it.
+---@param name string target
+---@param field CMenu.TargetField
+---@param value string? the current value, offered for editing
+edit_field = function(name, field, value)
+	vim.ui.input({
+		prompt = name .. " " .. (field.prompt or field.label) .. ": ",
+		default = value or "",
+		completion = field.completion,
+	}, function(v)
+		if not v then return end
+		v = vim.trim(v)
+		if v == "" then
+			set_field(name, field, nil)
+		else
+			set_field(name, field, field.store and field.store(v) or v)
+		end
+	end)
+end
+
 ---@param r CMenu.Render
 ---@param name string target
 ---@param field CMenu.TargetField
@@ -137,37 +173,15 @@ local function body_item_field(r, name, field)
 	r:line2{ field.label, { fill=true }, { text=value or field.unset, hl=hl } }
 	r:item_end()
 
-	local function set(v)
-		project.edit_target(name, function(s)
-			local was = runner.input_source(s)
-			s[field.key] = v
-			if field.after then
-				field.after(s, v, was)
-			end
-		end)
-	end
 	acts:set{
-		{ key="<CR>", desc="edit", action=function()
-			vim.ui.input({
-				prompt = name .. " " .. (field.prompt or field.label) .. ": ",
-				default = value or "",
-				completion = field.completion,
-			}, function(v)
-				if not v then return end
-				v = vim.trim(v)
-				if v == "" then
-					set(nil)
-				else
-					set(field.store and field.store(v) or v)
-				end
-			end)
-		end },
-		{ key="x", desc="clear", action=function() set(nil) end },
+		{ key="<CR>", desc="edit", action=function() edit_field(name, field, value) end },
+		{ key="x", desc="clear", action=function() set_field(name, field, nil) end },
 	}
 end
 
 --- Edit `name`'s input text in a buffer at the bottom: ":w" keeps it (and makes
---- it the input), ":q" leaves. A buffer rather than a prompt, since the usual
+--- it the input), ":q" leaves. Saving it empty keeps an empty input, which a
+--- program sees differently from typed input; only "x" on the row removes it. A buffer rather than a prompt, since the usual
 --- input is several lines pasted in.
 ---@param m CMenu.Float
 ---@param name string target
@@ -184,7 +198,7 @@ local function edit_input_text(m, name)
 			vim.bo[buf].bufhidden = "wipe"
 			vim.bo[buf].swapfile = false
 			local text = project.target_settings(name).input_text
-			vim.api.nvim_buf_set_lines(buf, 0, -1, false, text and vim.split(text, "\n") or {})
+			vim.api.nvim_buf_set_lines(buf, 0, -1, false, (text or "") ~= "" and vim.split(text, "\n") or {})
 			vim.bo[buf].modified = false
 			vim.api.nvim_create_autocmd("BufWriteCmd", {
 				buffer = buf,
@@ -196,14 +210,18 @@ local function edit_input_text(m, name)
 						return
 					end
 					local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-					local text = table.concat(lines, "\n")
+					-- an empty buffer still has one line
+					if #lines == 1 and lines[1] == "" then
+						lines = {}
+					end
 					project.edit_target(name, function(s)
 						local was = runner.input_source(s)
-						s.input_text = text ~= "" and text or nil
+						s.input_text = table.concat(lines, "\n")
 						set_source_after(s, "text", s.input_text, was)
 					end)
 					vim.bo[buf].modified = false
-					vim.notify(("cmake_menu: %s input text saved, %d lines"):format(name, #lines))
+					vim.notify(("cmake_menu: %s input text saved, %s"):format(name,
+						#lines == 0 and "empty" or #lines .. (#lines == 1 and " line" or " lines")))
 				end,
 			})
 		end
@@ -217,45 +235,45 @@ end
 
 --- Where stdin comes from, and the file and the text it can come from. Both are
 --- kept whichever is in use, so the puzzle's example and the real input can
---- sit side by side; <CR> on the input row switches to the next one that's set.
+--- sit side by side.
 ---@param r CMenu.Render
 ---@param m CMenu.Float
 ---@param name string target
 local function body_items_input(r, m, name)
 	local settings = project.target_settings(name)
 	local source = runner.input_source(settings)
-	-- the next source that has something to read: typing always does
-	local order = { "typed", "file", "text" }
-	local has = { typed = true, file = settings.input ~= nil, text = settings.input_text ~= nil }
-	local i = 1
-	for k, v in ipairs(order) do
-		if v == source then i = k end
-	end
-	local next_source = source
-	for step = 1, #order - 1 do
-		local cand = order[(i - 1 + step) % #order + 1]
-		if has[cand] then
-			next_source = cand
-			break
-		end
-	end
-
 	r:item_begin()
 	r:line2{ "input", { fill=true }, { text=source, hl=source == "typed" and HL.Dim or HL.Value } }
 	r:item_end()
-	if next_source ~= source then
-		acts:set{ key="<CR>", desc="use " .. next_source, action=function()
-			project.edit_target(name, function(s) s.input_from = next_source end)
-		end }
-	end
+	acts:set{ key="<CR>", desc="pick", action=function() state.dd_input = not state.dd_input end }
+	dropdown.render{
+		state = state,
+		open = "dd_input",
+		choices = function() return { "typed", "file", "text" } end,
+		tag = function(c) return c == source and "in use" or nil end,
+		on_pick = function(c, ctx)
+			ctx.close()
+			-- a file or text that isn't there yet is asked for, and becomes the
+			-- input once it's set (see set_source_after)
+			if c == "file" and not settings.input then
+				return edit_field(name, FIELDS.input, nil)
+			elseif c == "text" and not settings.input_text then
+				return edit_input_text(m, name)
+			end
+			project.edit_target(name, function(s) s.input_from = c end)
+		end,
+	}
 
 	body_item_field(r, name, FIELDS.input)
 
 	local text = settings.input_text
-	local count = text and #vim.split(text, "\n") or 0
+	local count = (text or "") ~= "" and #vim.split(text, "\n") or 0
+	local shown = "(none)"
+	if text then
+		shown = count == 0 and "empty" or count .. (count == 1 and " line" or " lines")
+	end
 	r:item_begin()
-	r:line2{ "  text", { fill=true }, { text=text and (count .. (count == 1 and " line" or " lines")) or "(none)",
-		hl=text and HL.Value or HL.Dim } }
+	r:line2{ "  text", { fill=true }, { text=shown, hl=text and HL.Value or HL.Dim } }
 	r:item_end()
 	acts:set{
 		{ key="<CR>", desc="edit", action=function() edit_input_text(m, name) end },

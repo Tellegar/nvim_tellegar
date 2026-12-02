@@ -484,17 +484,18 @@ local function run_target(p, target)
 	-- the text goes to the program the same way a file does; nvim removes its
 	-- temp dir on exit
 	local text_path
-	local lines = vim.split(settings.input_text or "", "\n")
+	-- "" is input with nothing in it: an empty file, not one empty line
+	local lines = (settings.input_text or "") ~= "" and vim.split(settings.input_text, "\n") or {}
 	if source == "text" then
 		text_path = vim.fn.tempname()
-		vim.fn.writefile(settings.input_text and lines or {}, text_path)
+		vim.fn.writefile(lines, text_path)
 	end
 	local commands = M.run_commands(p.root, p.build_dir, target, settings, text_path)
 	-- a line where the program starts: without it, one waiting for typed input
 	-- looks like a build that never finishes
 	local banner = ({
 		file = "-- " .. target.name .. " < " .. (settings.input or "") .. " --",
-		text = "-- " .. target.name .. " < input text (" .. (settings.input_text and #lines or 0) .. " lines) --",
+		text = "-- " .. target.name .. " < input text (" .. #lines .. (#lines == 1 and " line" or " lines") .. ") --",
 		typed = "-- " .. target.name .. ": type its input, Ctrl+D to end, Esc to stop typing --",
 	})[source]
 	table.insert(commands, #commands, "printf '\\n%s\\n' " .. utils.shell_escape(banner))

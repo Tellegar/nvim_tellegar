@@ -110,10 +110,13 @@ function M.render(o)
 	for i, choice in ipairs(choices) do
 		r:item_begin()
 		local tag = o.tag and o.tag(choice)
+		-- a branch line ties the choices to their anchor row, so they don't
+		-- read as the rows that follow
+		local branch = { text = i < count and "│ " or "╰ ", hl = HL.Dim }
 		if tag then
-			r:line2{ "  ", { text = text(choice) }, { fill = true }, { text = tag, hl = HL.Dim } }
+			r:line2{ branch, { text = text(choice) }, { fill = true }, { text = tag, hl = HL.Dim } }
 		else
-			r:line2{ "  ", { text = text(choice) } }
+			r:line2{ branch, { text = text(choice) } }
 		end
 		r:item_end()
 		---@type CMenu.DropdownCtx
