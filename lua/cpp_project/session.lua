@@ -52,7 +52,9 @@ M.configs = {}
 --- How one target is run. Every field unset is the plain case.
 ---@class CppProject.TargetSettings
 ---@field args string?       -- as typed in a shell, quoting included
+---@field input_from ("typed"|"file"|"text")? -- where stdin comes from; nil: the file if one is set, else typed
 ---@field input string?      -- stdin file, relative to the root when under it
+---@field input_text string? -- stdin as text kept here, lines joined with "\n"
 ---@field cwd string?        -- working directory, likewise; nil is the root
 ---@field env CMake.Define[]? -- environment variables to set
 

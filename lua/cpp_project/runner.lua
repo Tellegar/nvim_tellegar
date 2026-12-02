@@ -420,14 +420,24 @@ function M.cwd_path(root, settings)
 	return vim.startswith(cwd, "/") and cwd or vim.fs.normalize(root .. "/" .. cwd)
 end
 
+--- Where `settings` take stdin from. Kept apart from the file and the text
+--- themselves, so switching between an example and the real input loses neither.
+---@param settings CppProject.TargetSettings
+---@return "typed"|"file"|"text"
+function M.input_source(settings)
+	return settings.input_from or (settings.input and "file" or "typed")
+end
+
 --- The commands a Run chains with `&&`: build the target, then run it with its
---- settings. Also what the Target tab previews.
+--- settings. Also what the Target tab previews, where `text_path` (the file a
+--- Run writes the input text to) isn't known yet.
 ---@param root string
 ---@param build_dir string
 ---@param target CppProject.Run.Target
 ---@param settings CppProject.TargetSettings
+---@param text_path string?
 ---@return string[]
-function M.run_commands(root, build_dir, target, settings)
+function M.run_commands(root, build_dir, target, settings, text_path)
 	local out = {
 		"cmake --build " .. utils.shell_escape(build_dir) .. " --target " .. utils.shell_escape(target.name),
 	}
@@ -440,8 +450,11 @@ function M.run_commands(root, build_dir, target, settings)
 	end
 	parts[#parts + 1] = utils.shell_escape(target.path)
 	parts[#parts + 1] = settings.args
-	if settings.input then
+	local source = M.input_source(settings)
+	if source == "file" and settings.input then
 		parts[#parts + 1] = "< " .. utils.shell_escape(M.input_path(root, settings.input))
+	elseif source == "text" then
+		parts[#parts + 1] = "< " .. (text_path and utils.shell_escape(text_path) or "<input text>")
 	end
 	out[#out + 1] = table.concat(parts, " ")
 	return out
@@ -455,7 +468,12 @@ local function run_target(p, target)
 		return
 	end
 	local settings = (p.run.targets or {})[target.name] or {}
-	if settings.input and vim.fn.filereadable(M.input_path(p.root, settings.input)) == 0 then
+	local source = M.input_source(settings)
+	if source == "file" and not settings.input then
+		notify(target.name .. ": no input file set", vim.log.levels.ERROR)
+		return
+	end
+	if source == "file" and vim.fn.filereadable(M.input_path(p.root, settings.input)) == 0 then
 		notify("no such input file: " .. M.input_path(p.root, settings.input), vim.log.levels.ERROR)
 		return
 	end
@@ -463,15 +481,25 @@ local function run_target(p, target)
 		notify("no such working dir: " .. M.cwd_path(p.root, settings), vim.log.levels.ERROR)
 		return
 	end
-	local commands = M.run_commands(p.root, p.build_dir, target, settings)
+	-- the text goes to the program the same way a file does; nvim removes its
+	-- temp dir on exit
+	local text_path
+	local lines = vim.split(settings.input_text or "", "\n")
+	if source == "text" then
+		text_path = vim.fn.tempname()
+		vim.fn.writefile(settings.input_text and lines or {}, text_path)
+	end
+	local commands = M.run_commands(p.root, p.build_dir, target, settings, text_path)
 	-- a line where the program starts: without it, one waiting for typed input
 	-- looks like a build that never finishes
-	local banner = settings.input
-		and ("-- " .. target.name .. " < " .. settings.input .. " --")
-		or ("-- " .. target.name .. ": type its input, Ctrl+D to end, Esc to stop typing --")
+	local banner = ({
+		file = "-- " .. target.name .. " < " .. (settings.input or "") .. " --",
+		text = "-- " .. target.name .. " < input text (" .. (settings.input_text and #lines or 0) .. " lines) --",
+		typed = "-- " .. target.name .. ": type its input, Ctrl+D to end, Esc to stop typing --",
+	})[source]
 	table.insert(commands, #commands, "printf '\\n%s\\n' " .. utils.shell_escape(banner))
 	local cmd = table.concat(commands, " && ")
-	job(cmd, p.root, { interactive = not settings.input })
+	job(cmd, p.root, { interactive = source == "typed" })
 end
 
 ---@param p CppProject.Run.Project

@@ -24,10 +24,12 @@ local M = {}
 -- Tab state, passed by reference into the dropdown (see cmake_menu.dropdown).
 --   sel       - current selection index
 --   dd_target - expansion bool for the target dropdown
+--   dd_input  - expansion bool for the input-source dropdown
 --   shown     - name of the target shown, per root
 local state = {
 	sel = 1,
 	dd_target = false,
+	dd_input = false,
 	shown = {}, ---@type table<string, string>
 }
 local acts = actions.new()
@@ -88,19 +90,20 @@ end
 --- entering nothing.
 ---@class CMenu.TargetField
 ---@field label string
+---@field prompt string?                                     -- default: label
 ---@field key "args"|"input"|"cwd"
 ---@field unset string                                       -- shown when not set
 ---@field completion string?
 ---@field store (fun(v: string): string)?                    -- typed value -> stored value
 ---@field missing (fun(s: CppProject.TargetSettings): boolean)? -- set, but points at nothing
 
----@type CMenu.TargetField[]
+---@type table<string, CMenu.TargetField>
 local FIELDS = {
-	{ label="arguments", key="args", unset="(none)" },
-	{ label="input file", key="input", unset="(none, typed)", completion="file",
+	args = { label="arguments", key="args", unset="(none)" },
+	input = { label="  file", prompt="input file", key="input", unset="(none)", completion="file",
 		store = function(v) return utils.relative_to(project.root, runner.input_path(project.root, v)) end,
 		missing = function(s) return vim.fn.filereadable(runner.input_path(project.root, s.input)) == 0 end },
-	{ label="working dir", key="cwd", unset="(project root)", completion="dir",
+	cwd = { label="working dir", key="cwd", unset="(project root)", completion="dir",
 		store = function(v) return utils.relative_to(project.root, runner.cwd_path(project.root, { cwd = v })) end,
 		missing = function(s) return vim.fn.isdirectory(runner.cwd_path(project.root, s)) == 0 end },
 }
@@ -125,7 +128,7 @@ local function body_item_field(r, name, field)
 	acts:set{
 		{ key="<CR>", desc="edit", action=function()
 			vim.ui.input({
-				prompt = name .. " " .. field.label .. ": ",
+				prompt = name .. " " .. (field.prompt or field.label) .. ": ",
 				default = value or "",
 				completion = field.completion,
 			}, function(v)
@@ -139,6 +142,104 @@ local function body_item_field(r, name, field)
 			end)
 		end },
 		{ key="x", desc="clear", action=function() set(nil) end },
+	}
+end
+
+--- Edit `name`'s input text in a buffer at the bottom: ":w" keeps it (and makes
+--- it the input), ":q" leaves. A buffer rather than a prompt, since the usual
+--- input is several lines pasted in.
+---@param m CMenu.Float
+---@param name string target
+local function edit_input_text(m, name)
+	local root = project.root
+	local bufname = "cmake_menu://" .. name .. "/input"
+	vim.schedule(function()
+		m:close()
+		local buf = vim.fn.bufnr(bufname)
+		if buf == -1 then
+			buf = vim.api.nvim_create_buf(false, false)
+			vim.api.nvim_buf_set_name(buf, bufname)
+			vim.bo[buf].buftype = "acwrite"
+			vim.bo[buf].bufhidden = "wipe"
+			vim.bo[buf].swapfile = false
+			local text = project.target_settings(name).input_text
+			vim.api.nvim_buf_set_lines(buf, 0, -1, false, text and vim.split(text, "\n") or {})
+			vim.bo[buf].modified = false
+			vim.api.nvim_create_autocmd("BufWriteCmd", {
+				buffer = buf,
+				callback = function()
+					-- the session follows whichever project was opened last
+					if project.root ~= root then
+						vim.notify("cmake_menu: " .. root .. " isn't the current project any more, not saved",
+							vim.log.levels.ERROR)
+						return
+					end
+					local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+					local text = table.concat(lines, "\n")
+					project.edit_target(name, function(s)
+						s.input_text = text ~= "" and text or nil
+						s.input_from = "text"
+					end)
+					vim.bo[buf].modified = false
+					vim.notify(("cmake_menu: %s input text saved, %d lines"):format(name, #lines))
+				end,
+			})
+		end
+		local win = vim.fn.bufwinid(buf)
+		if win == -1 then
+			win = vim.api.nvim_open_win(buf, true, { split = "below", win = -1, height = 12 })
+		end
+		vim.api.nvim_set_current_win(win)
+	end)
+end
+
+local INPUT_SOURCES = {
+	{ value="typed", label="typed",  desc="type it into the program" },
+	{ value="file",  label="file",   desc="the file below" },
+	{ value="text",  label="text",   desc="the text below" },
+}
+
+--- Where stdin comes from, and the file and the text it can come from. Both are
+--- kept whichever is picked, so the puzzle's example and the real input can
+--- sit side by side.
+---@param r CMenu.Render
+---@param m CMenu.Float
+---@param name string target
+local function body_items_input(r, m, name)
+	local settings = project.target_settings(name)
+	local source = runner.input_source(settings)
+	r:item_begin()
+	r:line2{ "input", { fill=true }, { text=source, hl=source == "typed" and HL.Dim or HL.Value } }
+	r:item_end()
+	acts:set{ key="<CR>", desc="pick", action=function() state.dd_input = not state.dd_input end }
+	dropdown.render{
+		state = state,
+		open = "dd_input",
+		choices = function() return INPUT_SOURCES end,
+		text = function(c) return c.label end,
+		tag = function(c) return c.value == source and "in use" or c.desc end,
+		on_pick = function(c, ctx)
+			project.edit_target(name, function(s) s.input_from = c.value end)
+			ctx.close()
+			if c.value == "text" and not settings.input_text then
+				edit_input_text(m, name)
+			end
+		end,
+	}
+
+	body_item_field(r, name, FIELDS.input)
+
+	local text = settings.input_text
+	local count = text and #vim.split(text, "\n") or 0
+	r:item_begin()
+	r:line2{ "  text", { fill=true }, { text=text and (count .. (count == 1 and " line" or " lines")) or "(none)",
+		hl=text and HL.Value or HL.Dim } }
+	r:item_end()
+	acts:set{
+		{ key="<CR>", desc="edit", action=function() edit_input_text(m, name) end },
+		{ key="x", desc="clear", action=function()
+			project.edit_target(name, function(s) s.input_text = nil end)
+		end },
 	}
 end
 
@@ -251,9 +352,9 @@ local function render(m)
 	local target = shown_target(targets)
 	body_item_target(r, targets, target)
 	r:line("")
-	for _, field in ipairs(FIELDS) do
-		body_item_field(r, target.name, field)
-	end
+	body_item_field(r, target.name, FIELDS.args)
+	body_items_input(r, m, target.name)
+	body_item_field(r, target.name, FIELDS.cwd)
 	r:line("")
 	body_items_env(r, target.name)
 	r:line("")
