@@ -24,15 +24,14 @@ local M = {}
 -- Tab state, passed by reference into the dropdown (see cmake_menu.dropdown).
 --   sel       - current selection index
 --   dd_target - expansion bool for the target dropdown
---   dd_input  - expansion bool for the input-source dropdown
 --   shown     - name of the target shown, per root
 local state = {
 	sel = 1,
 	dd_target = false,
-	dd_input = false,
 	shown = {}, ---@type table<string, string>
 }
 local acts = actions.new()
+local set_source_after
 
 --- The target to show: the one picked here, else the one Run uses, else the first.
 ---@param targets CppProject.Run.Target[]
@@ -96,13 +95,29 @@ end
 ---@field completion string?
 ---@field store (fun(v: string): string)?                    -- typed value -> stored value
 ---@field missing (fun(s: CppProject.TargetSettings): boolean)? -- set, but points at nothing
+---@field after (fun(s: CppProject.TargetSettings, v: string?, was: string))? -- after a set or clear; `was` is the input source before it
+
+--- Setting the file or the text makes it the input; clearing the one in use
+--- goes back to typing it.
+---@param s CppProject.TargetSettings
+---@param source "file"|"text"
+---@param v string? the new value, nil when cleared
+---@param was string the input source before
+set_source_after = function(s, source, v, was)
+	if v then
+		s.input_from = source
+	elseif was == source then
+		s.input_from = "typed"
+	end
+end
 
 ---@type table<string, CMenu.TargetField>
 local FIELDS = {
 	args = { label="arguments", key="args", unset="(none)" },
 	input = { label="  file", prompt="input file", key="input", unset="(none)", completion="file",
 		store = function(v) return utils.relative_to(project.root, runner.input_path(project.root, v)) end,
-		missing = function(s) return vim.fn.filereadable(runner.input_path(project.root, s.input)) == 0 end },
+		missing = function(s) return vim.fn.filereadable(runner.input_path(project.root, s.input)) == 0 end,
+		after = function(s, v, was) set_source_after(s, "file", v, was) end },
 	cwd = { label="working dir", key="cwd", unset="(project root)", completion="dir",
 		store = function(v) return utils.relative_to(project.root, runner.cwd_path(project.root, { cwd = v })) end,
 		missing = function(s) return vim.fn.isdirectory(runner.cwd_path(project.root, s)) == 0 end },
@@ -123,7 +138,13 @@ local function body_item_field(r, name, field)
 	r:item_end()
 
 	local function set(v)
-		project.edit_target(name, function(s) s[field.key] = v end)
+		project.edit_target(name, function(s)
+			local was = runner.input_source(s)
+			s[field.key] = v
+			if field.after then
+				field.after(s, v, was)
+			end
+		end)
 	end
 	acts:set{
 		{ key="<CR>", desc="edit", action=function()
@@ -177,8 +198,9 @@ local function edit_input_text(m, name)
 					local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
 					local text = table.concat(lines, "\n")
 					project.edit_target(name, function(s)
+						local was = runner.input_source(s)
 						s.input_text = text ~= "" and text or nil
-						s.input_from = "text"
+						set_source_after(s, "text", s.input_text, was)
 					end)
 					vim.bo[buf].modified = false
 					vim.notify(("cmake_menu: %s input text saved, %d lines"):format(name, #lines))
@@ -193,39 +215,39 @@ local function edit_input_text(m, name)
 	end)
 end
 
-local INPUT_SOURCES = {
-	{ value="typed", label="typed",  desc="type it into the program" },
-	{ value="file",  label="file",   desc="the file below" },
-	{ value="text",  label="text",   desc="the text below" },
-}
-
 --- Where stdin comes from, and the file and the text it can come from. Both are
---- kept whichever is picked, so the puzzle's example and the real input can
---- sit side by side.
+--- kept whichever is in use, so the puzzle's example and the real input can
+--- sit side by side; <CR> on the input row switches to the next one that's set.
 ---@param r CMenu.Render
 ---@param m CMenu.Float
 ---@param name string target
 local function body_items_input(r, m, name)
 	local settings = project.target_settings(name)
 	local source = runner.input_source(settings)
+	-- the next source that has something to read: typing always does
+	local order = { "typed", "file", "text" }
+	local has = { typed = true, file = settings.input ~= nil, text = settings.input_text ~= nil }
+	local i = 1
+	for k, v in ipairs(order) do
+		if v == source then i = k end
+	end
+	local next_source = source
+	for step = 1, #order - 1 do
+		local cand = order[(i - 1 + step) % #order + 1]
+		if has[cand] then
+			next_source = cand
+			break
+		end
+	end
+
 	r:item_begin()
 	r:line2{ "input", { fill=true }, { text=source, hl=source == "typed" and HL.Dim or HL.Value } }
 	r:item_end()
-	acts:set{ key="<CR>", desc="pick", action=function() state.dd_input = not state.dd_input end }
-	dropdown.render{
-		state = state,
-		open = "dd_input",
-		choices = function() return INPUT_SOURCES end,
-		text = function(c) return c.label end,
-		tag = function(c) return c.value == source and "in use" or c.desc end,
-		on_pick = function(c, ctx)
-			project.edit_target(name, function(s) s.input_from = c.value end)
-			ctx.close()
-			if c.value == "text" and not settings.input_text then
-				edit_input_text(m, name)
-			end
-		end,
-	}
+	if next_source ~= source then
+		acts:set{ key="<CR>", desc="use " .. next_source, action=function()
+			project.edit_target(name, function(s) s.input_from = next_source end)
+		end }
+	end
 
 	body_item_field(r, name, FIELDS.input)
 
@@ -238,7 +260,11 @@ local function body_items_input(r, m, name)
 	acts:set{
 		{ key="<CR>", desc="edit", action=function() edit_input_text(m, name) end },
 		{ key="x", desc="clear", action=function()
-			project.edit_target(name, function(s) s.input_text = nil end)
+			project.edit_target(name, function(s)
+				local was = runner.input_source(s)
+				s.input_text = nil
+				set_source_after(s, "text", nil, was)
+			end)
 		end },
 	}
 end
