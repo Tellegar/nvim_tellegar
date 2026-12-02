@@ -13,6 +13,11 @@
 -- One job at a time: starting another is refused while one is alive, rather
 -- than killing a program the user may still be talking to. "q" in the split
 -- closes it, and stops its job if it's still running.
+--
+-- Typing into a program puts the split in terminal mode, where every key goes
+-- to the program. <Esc> leaves it (these programs read text, they don't need
+-- the key), and so does the program ending, so "q" and window moves work.
+
 
 local clangd = require("cpp_project.clangd")
 local cmake = require("cpp_project.cmake")
@@ -90,6 +95,7 @@ local function open_split()
 			vim.api.nvim_buf_delete(buf, { force = true }) -- also ends the job
 		end
 	end, { buffer = buf, nowait = true, desc = "close (stops the job)" })
+	vim.keymap.set("t", "<Esc>", [[<C-\><C-n>]], { buffer = buf, nowait = true, desc = "stop typing into the program" })
 	return buf
 end
 
@@ -116,6 +122,12 @@ local function job(cmd, root, opts)
 			if term.job == id then
 				term.job = nil
 			end
+			vim.schedule(function()
+				-- otherwise the next key would close the split, output and all
+				if vim.api.nvim_get_current_buf() == buf and vim.fn.mode() == "t" then
+					vim.cmd.stopinsert()
+				end
+			end)
 			if opts.on_exit then
 				-- out of the exit callback, where the terminal is still closing
 				vim.schedule(function() opts.on_exit(code) end)
