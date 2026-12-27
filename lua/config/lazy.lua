@@ -15,8 +15,13 @@ if not (vim.uv or vim.loop).fs_stat(lazypath) then
 end
 vim.opt.rtp:prepend(lazypath)
 
+-- the live lockfile stays out of the repo, see config/lockfile.lua
+local lockfile = require("config.lockfile")
+lockfile.setup()
+
 -- Setup lazy.nvim
 require("lazy").setup({
+	lockfile = lockfile.live,
 	spec = {
 		-- import your plugins
 		{ import = "plugins" },
